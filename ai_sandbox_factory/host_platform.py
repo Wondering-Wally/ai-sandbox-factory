@@ -624,17 +624,18 @@ for target, readonly, expected, token in json.loads(sys.argv[1]):
                 raise ValueError('Container writes are not visible in the selected host folder.')
 
 
-def wait_for_runtime_config(config, state):
+def wait_for_runtime_config(config, state, *, image=None):
     """Wait for a running Mac VM to see atomically published Pi settings.
 
     A shared directory can briefly retain old lookups after a host rename.
-    Confirm the actual bytes before a helper or the next Pi turn reads them.
+    Confirm the actual bytes before a helper, new container, or next Pi turn reads them.
     """
     if not is_mac() or config.get('engine') != 'podman' or not config.get('podman_connection'):
         return
     from . import sandbox
     current = sandbox.inspect(config, sandbox.names(config)[0])
-    if not current or not current['State']['Running']:
+    running = bool(current and current['State']['Running'])
+    if not running and not image:
         return
     root = Path(state) / 'runtime-config'
     expected = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -652,9 +653,17 @@ while True:
     if time.monotonic()>=deadline: raise TimeoutError('Updated settings are not visible: '+', '.join(sorted(missing)))
     time.sleep(.02)
 """
+    command = (
+        ['podman', 'exec', current['Id'], 'python3', '-c', script, json.dumps(expected, sort_keys=True)]
+        if running else
+        ['podman', 'run', '--rm', '--network=none', '--cap-drop=ALL',
+         '--entrypoint=python3', '--security-opt=label=disable', '--security-opt=no-new-privileges',
+         '--userns=keep-id:uid=1000,gid=1000', '--user=1000:1000',
+         '--mount', f'type=bind,src={root},dst=/opt/pi-security/config,ro',
+         image, '-c', script, json.dumps(expected, sort_keys=True)]
+    )
     try:
-        result = subprocess.run(['podman', 'exec', current['Id'], 'python3', '-c', script,
-                                 json.dumps(expected, sort_keys=True)], stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=25)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError(f'The Mac VM could not load the saved sandbox settings: {error}. '

@@ -1115,6 +1115,7 @@ def _up(config, state, *, prepare_sign_in=True, workspace_only=False):
                 args += ['--memory=' + memory_limit(config['memory'])]
             if not native and 'options' in config:
                 prepare_options(config, state)
+                host_platform.wait_for_runtime_config(config, state, image=dev_image)
                 # The connector socket directories are also mounted in their credential containers.
                 mode = 'ro,z' if connectors.enabled(config) and not host_platform.is_mac() else host_platform.bind_mode()
                 args += ['-v', f'{state / "runtime-config"}:/opt/pi-security/config:{mode}',

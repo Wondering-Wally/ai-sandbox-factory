@@ -97,6 +97,16 @@ class HostTests(unittest.TestCase):
                     patch.object(host.subprocess, 'run') as run:
                 host.wait_for_runtime_config(config, state)
                 run.assert_not_called()
+            (state / 'runtime-config' / 'web-providers.json').write_text('{"enabled": true}\n')
+            with patch.object(host, 'is_mac', return_value=True), \
+                    patch.object(sandbox, 'inspect', return_value=None), \
+                    patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ready\n', '')) as run:
+                host.wait_for_runtime_config(config, state, image='localhost/dev:test')
+                command = run.call_args.args[0]
+                self.assertEqual(command[:4], ['podman', 'run', '--rm', '--network=none'])
+                self.assertIn(f'type=bind,src={state / "runtime-config"},dst=/opt/pi-security/config,ro', command)
+                self.assertIn('localhost/dev:test', command)
+                self.assertIn('web-providers.json', json.loads(command[-1]))
             with patch.object(host, 'is_mac', return_value=True), \
                     patch.object(sandbox, 'inspect', return_value={'Id': 'a' * 64, 'State': {'Running': True}}), \
                     patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 125, '', 'VM connection refused')):
