@@ -171,8 +171,111 @@ function matchesCredentialScope(route, secret) {
   );
 }
 
+function positiveInt(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export function ollamaModelMetadata(show) {
+  if (!show || typeof show !== 'object' || Array.isArray(show)) return null;
+  const capabilities = Array.isArray(show.capabilities) ? show.capabilities : null;
+  if (capabilities && capabilities.length && !capabilities.includes('completion')) return null;
+  let contextLength = null;
+  if (typeof show.parameters === 'string') {
+    const match = /^\s*num_ctx\s+(\d+)\s*$/m.exec(show.parameters);
+    if (match) contextLength = positiveInt(Number(match[1]));
+  }
+  if (!contextLength && show.model_info && typeof show.model_info === 'object' && !Array.isArray(show.model_info)) {
+    const arch = typeof show.model_info['general.architecture'] === 'string' ? show.model_info['general.architecture'] : null;
+    if (arch) contextLength = positiveInt(show.model_info[`${arch}.context_length`]);
+    if (!contextLength) {
+      for (const [key, value] of Object.entries(show.model_info)) {
+        if (key.endsWith('.context_length') && positiveInt(value)) { contextLength = value; break; }
+      }
+    }
+  }
+  if (!contextLength) return null;
+  const inputModalities = capabilities
+    ? (capabilities.includes('vision') ? ['text', 'image'] : capabilities.includes('completion') ? ['text'] : null)
+    : null;
+  return {context_length: contextLength, input_modalities: inputModalities};
+}
+
+function queryOllamaShow(url, modelId, authHeader, localDestination, timeoutMs = 3000) {
+  const payload = Buffer.from(JSON.stringify({name: modelId}));
+  const reqHeaders = {
+    'content-type': 'application/json',
+    'content-length': String(payload.length),
+    'accept-encoding': 'identity',
+    host: url.host,
+    ...(authHeader ? {authorization: authHeader} : {}),
+  };
+  return new Promise(resolve => {
+    let settled = false;
+    const done = value => { if (!settled) { settled = true; resolve(value); } };
+    const request = http.request({...localDestination(url, '/api/show'), method: 'POST', headers: reqHeaders, timeout: timeoutMs}, response => {
+      if ([404, 405, 501].includes(response.statusCode)) { response.destroy(); return done({unsupported: true, show: null}); }
+      if (response.statusCode !== 200) { response.destroy(); return done({unsupported: false, show: null}); }
+      const chunks = [];
+      let size = 0;
+      response.on('data', chunk => {
+        size += chunk.length;
+        if (size > 2 * 1024 * 1024) { response.destroy(); done({unsupported: false, show: null}); return; }
+        chunks.push(chunk);
+      });
+      response.on('end', () => {
+        try { done({unsupported: false, show: JSON.parse(Buffer.concat(chunks).toString('utf8'))}); }
+        catch { done({unsupported: false, show: null}); }
+      });
+      response.on('error', () => done({unsupported: false, show: null}));
+    });
+    request.on('timeout', () => { request.destroy(); done({unsupported: false, show: null}); });
+    request.on('error', () => done({unsupported: false, show: null}));
+    request.end(payload);
+  });
+}
+
+export async function enrichLocalModels(rawBuffer, url, requestHeaders, localDestination = localGatewayOptions) {
+  let parsed;
+  try { parsed = JSON.parse(rawBuffer.toString('utf8')); } catch { return rawBuffer; }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.data) || !parsed.data.length) return rawBuffer;
+  const candidates = [];
+  for (let i = 0; i < parsed.data.length; i++) {
+    const m = parsed.data[i];
+    if (m && typeof m === 'object' && typeof m.id === 'string' && m.id.length &&
+        !positiveInt(m.context_length) && !positiveInt(m.max_model_len)) {
+      candidates.push(i);
+    }
+  }
+  if (!candidates.length) return rawBuffer;
+  const authHeader = requestHeaders?.authorization;
+  let changed = false;
+  const apply = (index, show) => {
+    const meta = ollamaModelMetadata(show);
+    if (!meta) return;
+    const model = parsed.data[index];
+    model.context_length = meta.context_length;
+    if (meta.input_modalities && !model.architecture?.input_modalities) {
+      model.architecture = {...(model.architecture && typeof model.architecture === 'object' ? model.architecture : {}),
+        input_modalities: meta.input_modalities};
+    }
+    changed = true;
+  };
+  const first = await queryOllamaShow(url, parsed.data[candidates[0]].id, authHeader, localDestination);
+  if (first.unsupported || !first.show) return rawBuffer;
+  apply(candidates[0], first.show);
+  let next = 1;
+  await Promise.all(Array.from({length: Math.min(4, candidates.length - 1)}, async () => {
+    while (next < candidates.length) {
+      const idx = candidates[next++];
+      const result = await queryOllamaShow(url, parsed.data[idx].id, authHeader, localDestination);
+      if (result.show) apply(idx, result.show);
+    }
+  }));
+  return changed ? Buffer.from(JSON.stringify(parsed)) : rawBuffer;
+}
+
 export function createBroker(routes, credentials, {idleMs=0, totalMs=0, maxBody=32*1024*1024, maxBuffered=64*1024*1024, concurrency=Infinity,
-  logError=record=>console.error(JSON.stringify(record))}={}) {
+  logError=record=>console.error(JSON.stringify(record)), localDestination=localGatewayOptions}={}) {
   let active = 0, reserved = 0;
   const uploads = [];
   function admitUploads() {
@@ -359,7 +462,7 @@ export function createBroker(routes, credentials, {idleMs=0, totalMs=0, maxBody=
       }
       if (finished) return;
       const upstreamRequestPath = upstreamPath+(match[3] ? '?'+match[3] : '');
-      const destination = route.local ? localGatewayOptions(url, upstreamRequestPath)
+      const destination = route.local ? localDestination(url, upstreamRequestPath)
         : {protocol:url.protocol,hostname:url.hostname,port:url.port,path:upstreamRequestPath};
       upstream = (url.protocol === 'https:' ? https : http).request({
         ...destination, method:req.method, headers, timeout:idleMs}, async response => {
@@ -415,10 +518,12 @@ export function createBroker(routes, credentials, {idleMs=0, totalMs=0, maxBody=
               chunks.push(chunk);
             }
             const original = Buffer.concat(chunks);
-            const data = JSON.parse(original.toString('utf8'));
+            const enriched = await enrichLocalModels(original, url, headers, localDestination);
+            if (finished) return;
+            const data = JSON.parse(enriched.toString('utf8'));
             const models = Array.isArray(data?.data) ? data.data.filter(isChatCandidate) : null;
             res.writeHead(response.statusCode,{'content-type':'application/json'});
-            return res.end(models && models.length !== data.data.length ? JSON.stringify({...data,data:models}) : original);
+            return res.end(models && models.length !== data.data.length ? JSON.stringify({...data,data:models}) : enriched);
           } catch (error) { return fail(res,502,'Could not read the local model catalogue.',error); }
         }
         const safe = {};

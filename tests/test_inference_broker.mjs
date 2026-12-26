@@ -698,3 +698,88 @@ test('Qwen speaker samples stay bound to the local sandbox, speech port and lang
   fs.symlinkSync(file+'.bak',file);
   await assert.rejects(local(),{code:'ELOOP'});
 });
+
+test('local /v1/models enriches Ollama models from /api/show while keeping /api/show blocked directly', async t => {
+  const showCalls = [];
+  const ollama = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, {'content-type': 'application/json'});
+        return res.end(JSON.stringify({object: 'list', data: [
+          {id: 'nomic-embed-text:latest', object: 'model', owned_by: 'library'},
+          {id: 'gemma4:12b', object: 'model', owned_by: 'library'},
+          {id: 'qwen-custom:9b', object: 'model', owned_by: 'library'},
+          {id: 'qwen2.5-coder:14b', object: 'model', owned_by: 'library'},
+        ]}));
+      }
+      if (req.method === 'POST' && req.url === '/api/show') {
+        const {name} = JSON.parse(body);
+        showCalls.push(name);
+        const fixtures = {
+          'nomic-embed-text:latest': {capabilities: ['embedding'], model_info: {'nomic-bert.context_length': 2048}},
+          'gemma4:12b': {capabilities: ['completion', 'vision', 'tools'], model_info: {'general.architecture': 'gemma4_unified', 'gemma4_unified.context_length': 262144}},
+          'qwen-custom:9b': {capabilities: ['completion'], parameters: 'temperature 0.7\nnum_ctx 16384\n', model_info: {'qwen35.context_length': 262144}},
+          'qwen2.5-coder:14b': {capabilities: ['completion', 'tools'], model_info: {'qwen2.context_length': 32768}},
+        };
+        res.writeHead(200, {'content-type': 'application/json'});
+        return res.end(JSON.stringify(fixtures[name] ?? {}));
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await listen(ollama); t.after(() => close(ollama));
+  const routes = compileRoutes({'local-11434': {
+    local: true, origin: 'http://local-model.internal:11434', auth: {type: 'bearer'},
+    operations: [{method: 'GET', path: '/v1/models'}, operation],
+  }});
+  const localDestination = (_url, requestPath) => ({hostname: '127.0.0.1', port: ollama.address().port, path: requestPath});
+  const broker = createBroker(routes, () => ({}), {localDestination});
+  await listen(broker); t.after(() => close(broker));
+  const base = 'http://127.0.0.1:' + broker.address().port;
+  const response = await fetch(base + '/r/local-11434/v1/models');
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  const byId = Object.fromEntries(payload.data.map(m => [m.id, m]));
+  assert.equal(byId['nomic-embed-text:latest'].context_length, undefined);
+  assert.equal(byId['gemma4:12b'].context_length, 262144);
+  assert.deepEqual(byId['gemma4:12b'].architecture, {input_modalities: ['text', 'image']});
+  assert.equal(byId['qwen-custom:9b'].context_length, 16384);
+  assert.deepEqual(byId['qwen-custom:9b'].architecture, {input_modalities: ['text']});
+  assert.equal(byId['qwen2.5-coder:14b'].context_length, 32768);
+  assert.deepEqual(byId['qwen2.5-coder:14b'].architecture, {input_modalities: ['text']});
+  assert.equal(showCalls.length, 4);
+  assert.equal((await fetch(base + '/r/local-11434/api/show', {method: 'POST', body: '{"name":"gemma4:12b"}'})).status, 404);
+});
+
+test('local /v1/models skips /api/show when context_length is already present and bails out on 404', async t => {
+  let showCalls = 0;
+  let modelsBody = JSON.stringify({object: 'list', data: [
+    {id: 'already-known', context_length: 65536},
+    {id: 'vllm-known', max_model_len: 131072},
+  ]});
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, {'content-type': 'application/json'});
+      return res.end(modelsBody);
+    }
+    if (req.url === '/api/show') showCalls++;
+    res.writeHead(404).end();
+  });
+  await listen(upstream); t.after(() => close(upstream));
+  const routes = compileRoutes({'local-8000': {
+    local: true, origin: 'http://local-model.internal:8000', auth: {type: 'bearer'},
+    operations: [{method: 'GET', path: '/v1/models'}, operation],
+  }});
+  const localDestination = (_url, requestPath) => ({hostname: '127.0.0.1', port: upstream.address().port, path: requestPath});
+  const broker = createBroker(routes, () => ({}), {localDestination});
+  await listen(broker); t.after(() => close(broker));
+  const base = 'http://127.0.0.1:' + broker.address().port;
+  assert.equal(await (await fetch(base + '/r/local-8000/v1/models')).text(), modelsBody);
+  assert.equal(showCalls, 0);
+  modelsBody = JSON.stringify({object: 'list', data: [{id: 'm1'}, {id: 'm2'}, {id: 'm3'}]});
+  assert.equal(await (await fetch(base + '/r/local-8000/v1/models')).text(), modelsBody);
+  assert.equal(showCalls, 1);
+});
